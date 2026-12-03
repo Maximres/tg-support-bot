@@ -24,6 +24,9 @@ server {
 
     client_max_body_size 60M;
 
+    # Подключаемые блоки: бот-бухгалтер (buh.inc) и подобные. Если файлов нет, строка ничего не делает
+    include /etc/nginx/conf.d/*.inc;
+
     root /var/www/public;
     index index.php index.html;
 
