@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Cache;
 /**
  * Следит за здоровьем вебхука: копится очередь обновлений или Telegram получает ошибки от сервера.
  * Запускается планировщиком; о проблеме пишет в группу поддержки, не чаще раза в час.
+ * Когда после предупреждения всё наладилось (ошибок нет, очередь пуста), сообщает об этом один раз.
  */
 class TelegramCheckWebhook extends Command
 {
@@ -17,6 +18,9 @@ class TelegramCheckWebhook extends Command
     protected $description = 'Проверяет вебхук Telegram и сообщает в группу, если очередь обновлений копится или есть ошибки доставки';
 
     private const ALERT_LOCK = 'webhook_monitor_alert';
+
+    /** Метка «в группу ушло предупреждение, о восстановлении ещё не сообщали» */
+    private const OPEN_ALERT = 'webhook_monitor_open_alert';
 
     /**
      * @return int
@@ -43,6 +47,10 @@ class TelegramCheckWebhook extends Command
 
         if ($problems === []) {
             $this->info('Вебхук в порядке, в очереди: ' . (int)($info['pending_update_count'] ?? 0));
+
+            if (!$this->option('no-alert')) {
+                $this->notifyRecovered($info);
+            }
 
             return Command::SUCCESS;
         }
@@ -107,6 +115,42 @@ class TelegramCheckWebhook extends Command
 
         // Не доставили — не блокируем следующую попытку на час
         if (!$answer->ok) {
+            Cache::forget(self::ALERT_LOCK);
+
+            return;
+        }
+
+        // Запоминаем, что предупреждали: когда всё наладится, напишем об этом
+        Cache::put(self::OPEN_ALERT, time(), now()->addDays(7));
+    }
+
+    /**
+     * Сообщает в группу, что после предупреждения вебхук снова в порядке: ошибок нет и очередь пуста,
+     * то есть все обновления доставлены. Одно сообщение на одно предупреждение.
+     *
+     * @param array $info Ответ getWebhookInfo
+     *
+     * @return void
+     */
+    private function notifyRecovered(array $info): void
+    {
+        $alertedAt = (int)Cache::get(self::OPEN_ALERT, 0);
+        $groupId = config('traffic_source.settings.telegram.group_id');
+
+        // Предупреждения не было, либо в очереди ещё что-то есть (рано говорить «всё доставлено»)
+        if ($alertedAt === 0 || empty($groupId) || (int)($info['pending_update_count'] ?? 0) > 0) {
+            return;
+        }
+
+        $answer = TelegramMethods::sendQueryTelegram('sendMessage', [
+            'chat_id' => $groupId,
+            'text' => __('messages.webhook_monitor.recovered', ['since' => date('H:i', $alertedAt)]),
+            'parse_mode' => 'html',
+        ]);
+
+        // Не доставили — метка остаётся, следующая проверка попробует снова
+        if ($answer->ok) {
+            Cache::forget(self::OPEN_ALERT);
             Cache::forget(self::ALERT_LOCK);
         }
     }

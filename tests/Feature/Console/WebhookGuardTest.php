@@ -243,6 +243,90 @@ class WebhookGuardTest extends TestCase
         $this->assertCount(0, $this->alerts());
     }
 
+    public function test_group_is_told_once_when_everything_is_delivered_after_an_alert(): void
+    {
+        $url = 'https://example.test/api/telegram/bot';
+
+        // Проблема: ошибка доставки только что случилась — предупреждение в группу
+        $this->webhookInfo = ['url' => $url, 'pending_update_count' => 0, 'last_error_date' => time() - 60, 'last_error_message' => 'Read timeout expired'];
+        $this->artisan('telegram:check-webhook')->assertFailed();
+        $this->assertCount(1, $this->alerts());
+
+        // Пока ошибка «свежая», сообщения о восстановлении нет
+        $this->artisan('telegram:check-webhook')->assertFailed();
+        $this->assertCount(1, $this->alerts());
+
+        // Прошло достаточно времени, очередь пуста: одно сообщение «всё доставлено»
+        $this->webhookInfo['last_error_date'] = time() - 3600;
+        $this->artisan('telegram:check-webhook')->assertSuccessful();
+
+        $messages = $this->alerts();
+        $this->assertCount(2, $messages);
+        $this->assertStringContainsString('Бот снова в норме', $messages[1][0]['text']);
+        $this->assertStringContainsString('все сообщения доставлены', $messages[1][0]['text']);
+
+        // Повторно не пишем
+        $this->artisan('telegram:check-webhook')->assertSuccessful();
+        $this->assertCount(2, $this->alerts());
+    }
+
+    public function test_no_recovery_message_without_a_previous_alert(): void
+    {
+        $this->webhookInfo = ['url' => 'https://example.test/api/telegram/bot', 'pending_update_count' => 0, 'last_error_date' => time() - 3600, 'last_error_message' => 'Read timeout expired'];
+
+        $this->artisan('telegram:check-webhook')->assertSuccessful();
+
+        $this->assertCount(0, $this->alerts());
+    }
+
+    public function test_recovery_waits_until_the_queue_is_empty(): void
+    {
+        $url = 'https://example.test/api/telegram/bot';
+        $this->webhookInfo = ['url' => $url, 'pending_update_count' => 50];
+        $this->artisan('telegram:check-webhook')->assertFailed();
+
+        // Очередь уже ниже порога предупреждения, но ещё не пуста — «всё доставлено» пока рано
+        $this->webhookInfo['pending_update_count'] = 3;
+        $this->artisan('telegram:check-webhook')->assertSuccessful();
+        $this->assertCount(1, $this->alerts());
+
+        $this->webhookInfo['pending_update_count'] = 0;
+        $this->artisan('telegram:check-webhook')->assertSuccessful();
+        $this->assertCount(2, $this->alerts());
+    }
+
+    public function test_failed_recovery_message_is_retried_and_a_new_incident_alerts_again(): void
+    {
+        $url = 'https://example.test/api/telegram/bot';
+        $this->webhookInfo = ['url' => $url, 'pending_update_count' => 50];
+        $this->artisan('telegram:check-webhook')->assertFailed();
+
+        $this->webhookInfo['pending_update_count'] = 0;
+        $this->sendFails = true;
+        $this->artisan('telegram:check-webhook')->assertSuccessful();
+        $this->sendFails = false;
+        $this->artisan('telegram:check-webhook')->assertSuccessful();
+
+        $statuses = array_map(fn ($pair) => $pair[1]->status(), $this->alerts());
+        $this->assertSame([200, 403, 200], $statuses);
+
+        // Новая проблема сразу после восстановления не ждёт час
+        $this->webhookInfo['pending_update_count'] = 80;
+        $this->artisan('telegram:check-webhook')->assertFailed();
+        $this->assertCount(4, $this->alerts());
+    }
+
+    public function test_no_alert_option_neither_alerts_nor_reports_recovery(): void
+    {
+        $url = 'https://example.test/api/telegram/bot';
+        $this->webhookInfo = ['url' => $url, 'pending_update_count' => 50];
+        $this->artisan('telegram:check-webhook')->assertFailed();
+
+        $this->webhookInfo['pending_update_count'] = 0;
+        $this->artisan('telegram:check-webhook', ['--no-alert' => true])->assertSuccessful();
+        $this->assertCount(1, $this->alerts());
+    }
+
     public function test_command_is_scheduled_with_a_short_overlap_lock(): void
     {
         $event = collect(app(\Illuminate\Console\Scheduling\Schedule::class)->events())
